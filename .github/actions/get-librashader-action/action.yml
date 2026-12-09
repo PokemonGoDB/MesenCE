@@ -10,7 +10,8 @@ inputs:
 runs:
   using: 'composite'
   steps:
-    - name: Download, extract, and copy file
+    - name: Download prebuilt librashader (if available)
+      id: download
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
@@ -18,15 +19,50 @@ runs:
         $zipPath = "librashader.zip"
         $extractDir = "librashader"
 
-        Invoke-WebRequest -Uri "https://nightly.link/SourMesen/librashader/workflows/build/Mesen/${{ inputs.url }}" -OutFile $zipPath -MaximumRedirection 10
-        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+        try {
+            Invoke-WebRequest -Uri "https://nightly.link/SourMesen/librashader/workflows/build/Mesen/${{ inputs.url }}" -OutFile $zipPath -MaximumRedirection 10
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
-        $targetFile = Get-ChildItem -Path $extractDir -File -Filter "${{ inputs.file }}" | Select-Object -First 1
+            $targetFile = Get-ChildItem -Path $extractDir -File -Filter "${{ inputs.file }}" | Select-Object -First 1
+            if ($null -eq $targetFile) {
+                throw "File '${{ inputs.file }}' was not found inside the ZIP archive."
+            }
 
-        if ($null -eq $targetFile) {
-            Write-Error "File '${{ inputs.file }}' was not found inside the ZIP archive."
+            Copy-Item -Path $targetFile.FullName -Destination "${{ inputs.dest }}" -Force
+            Write-Host "Successfully copied '${{ inputs.file }}' to '${{ inputs.dest }}'."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "found=true"
+        } catch {
+            Write-Warning "Prebuilt librashader download failed ($($_.Exception.Message)); falling back to building from SourMesen/librashader@Mesen."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "found=false"
         }
 
-        Copy-Item -Path $targetFile.FullName -Destination "${{ inputs.dest }}" -Force
+    - name: Install stable Rust (fallback)
+      if: steps.download.outputs.found != 'true'
+      uses: dtolnay/rust-toolchain@stable
 
-        Write-Host "Successfully copied '${{ inputs.file }}' to '${{ inputs.dest }}'."
+    - name: Build librashader from source (fallback)
+      if: steps.download.outputs.found != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+
+        $srcDir = Join-Path ([System.IO.Path]::GetTempPath()) "librashader-src"
+        if (Test-Path $srcDir) { Remove-Item -Recurse -Force $srcDir }
+        git clone --depth 1 --branch Mesen https://github.com/SourMesen/librashader.git $srcDir
+
+        $features = if ($IsWindows) { "runtime-d3d11" } else { "runtime-opengl" }
+        Push-Location $srcDir
+        try {
+            cargo run -p librashader-build-script -- --profile optimized -- --no-default-features --features $features
+            if ($LASTEXITCODE -ne 0) { throw "librashader build failed with exit code $LASTEXITCODE" }
+        } finally {
+            Pop-Location
+        }
+
+        $built = Join-Path $srcDir "target/optimized/${{ inputs.file }}"
+        if (-not (Test-Path $built)) {
+            Write-Error "Expected built file '$built' not found."
+        }
+        Copy-Item -Path $built -Destination "${{ inputs.dest }}" -Force
+        Remove-Item -Recurse -Force $srcDir
+        Write-Host "Built and copied '${{ inputs.file }}' to '${{ inputs.dest }}'."
